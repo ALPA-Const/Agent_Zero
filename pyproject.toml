@@ -1,0 +1,136 @@
+[project]
+name = "agent-zero"
+version = "0.9.8"
+description = "Autonomous AI agent framework with multi-agent hierarchy"
+requires-python = ">=3.11"
+readme = "README.md"
+license = {text = "Apache-2.0"}
+
+# ---------------------------------------------------------------------------
+# Ruff — linting & formatting
+# ---------------------------------------------------------------------------
+[tool.ruff]
+target-version = "py311"
+line-length = 120
+src = ["python"]
+exclude = [
+    ".git",
+    "__pycache__",
+    "*.pyc",
+    ".venv",
+    "venv",
+    "tmp",
+    "logs",
+    "work_dir",
+    "knowledge",
+    "memory",
+    "webui/node_modules",
+]
+
+[tool.ruff.lint]
+select = [
+    "E",       # pycodestyle errors
+    "W",       # pycodestyle warnings
+    "F",       # pyflakes
+    "I",       # isort
+    "N",       # pep8-naming
+    "UP",      # pyupgrade
+    "B",       # bugbear
+    "A",       # builtins shadowing
+    "S",       # bandit (security)
+    "T20",     # print statements
+    "SIM",     # simplify
+    "RUF",     # ruff-specific rules
+]
+ignore = [
+    "E501",    # line length handled by formatter
+    "S101",    # assert usage OK in tests
+    "T201",    # print() OK — project uses PrintStyle which wraps print
+    "S603",    # subprocess calls are intentional (ffmpeg, docker)
+    "S607",    # partial executable path OK for system tools
+    "B008",    # function call in default arg — common in Flask/Pydantic
+    "A002",    # shadowing builtins like `input`, `type` — existing API pattern
+    "A001",    # shadowing builtins — existing pattern
+    "N802",    # function name casing — existing pattern
+    "N806",    # variable name casing — existing pattern
+    "N815",    # mixedCase in class scope — existing pattern
+    "UP007",   # Use X | Y for union types — keep Optional for 3.9 compat
+    "RUF012",  # mutable class variables — Pydantic models use them
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**/*.py" = ["S101", "S106", "S105"]  # allow assert, hardcoded passwords in tests
+"python/api/**/*.py" = ["A002"]               # allow `input` parameter shadowing in API handlers
+
+[tool.ruff.lint.isort]
+known-first-party = ["python", "agent", "initialize"]
+
+# ---------------------------------------------------------------------------
+# Mypy — static type checking
+# ---------------------------------------------------------------------------
+[tool.mypy]
+python_version = "3.11"
+warn_return_any = true
+warn_unused_configs = true
+disallow_untyped_defs = false          # too many existing untyped funcs to flip now
+check_untyped_defs = true
+ignore_missing_imports = true          # many deps lack stubs
+show_error_codes = true
+pretty = true
+exclude = [
+    "tmp/",
+    "logs/",
+    "work_dir/",
+    "knowledge/",
+    "webui/",
+]
+
+[[tool.mypy.overrides]]
+module = "python.helpers.*"
+warn_return_any = true
+disallow_untyped_defs = false
+
+[[tool.mypy.overrides]]
+module = "tests.*"
+disallow_untyped_defs = false
+
+# ---------------------------------------------------------------------------
+# Pytest
+# ---------------------------------------------------------------------------
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+python_files = ["test_*.py", "*_test.py"]
+python_functions = ["test_*"]
+asyncio_mode = "auto"
+markers = [
+    "slow: marks tests as slow (deselect with '-m \"not slow\"')",
+    "integration: marks integration tests that need external services",
+    "unit: marks fast unit tests",
+]
+addopts = [
+    "--strict-markers",
+    "--tb=short",
+    "-q",
+]
+
+# ---------------------------------------------------------------------------
+# Coverage
+# ---------------------------------------------------------------------------
+[tool.coverage.run]
+source = ["python"]
+omit = [
+    "python/api/*",          # API handlers tested via integration
+    "*/tmp/*",
+    "*/logs/*",
+]
+
+[tool.coverage.report]
+show_missing = true
+skip_empty = true
+fail_under = 30            # start low, raise as coverage improves
+exclude_lines = [
+    "pragma: no cover",
+    "if __name__ == .__main__.",
+    "if TYPE_CHECKING:",
+    "raise NotImplementedError",
+]
