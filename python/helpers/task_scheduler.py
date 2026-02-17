@@ -3,6 +3,7 @@ from datetime import datetime, timezone, timedelta
 import os
 import random
 import threading
+import time
 from urllib.parse import urlparse
 import uuid
 from enum import Enum
@@ -27,6 +28,7 @@ import pytz
 from typing import Annotated
 
 SCHEDULER_FOLDER = "usr/scheduler"
+HISTORY_FOLDER = "usr/scheduler/history"
 
 # ----------------------
 # Task Models
@@ -38,12 +40,42 @@ class TaskState(str, Enum):
     RUNNING = "running"
     DISABLED = "disabled"
     ERROR = "error"
+    RETRYING = "retrying"
 
 
 class TaskType(str, Enum):
     AD_HOC = "adhoc"
     SCHEDULED = "scheduled"
     PLANNED = "planned"
+
+
+class RetryPolicy(BaseModel):
+    """Configurable retry policy for failed tasks."""
+    max_retries: int = Field(default=0, description="Max retry attempts (0 = no retry)")
+    backoff_base: float = Field(default=2.0, description="Base delay in seconds for exponential backoff")
+    backoff_max: float = Field(default=300.0, description="Maximum delay between retries in seconds")
+    retry_on_error: bool = Field(default=True, description="Whether to retry on error")
+
+
+class ExecutionRecord(BaseModel):
+    """Record of a single task execution for audit trail."""
+    timestamp: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    duration_seconds: float = 0.0
+    status: str = "unknown"  # "success", "error", "timeout", "cancelled"
+    result: str = ""
+    error: str = ""
+    attempt: int = 1
+
+
+class WebhookConfig(BaseModel):
+    """Webhook notification configuration for task events."""
+    url: str = Field(default="", description="HTTP endpoint to call")
+    events: list[str] = Field(
+        default_factory=lambda: ["on_success", "on_error"],
+        description="Events to trigger webhook: on_success, on_error, on_start, on_timeout",
+    )
+    headers: Dict[str, str] = Field(default_factory=dict)
+    timeout: int = Field(default=10, description="Request timeout in seconds")
 
 
 class TaskSchedule(BaseModel):
@@ -131,6 +163,16 @@ class BaseTask(BaseModel):
     updated_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
     last_run: datetime | None = None
     last_result: str | None = None
+    # --- Elite-level additions ---
+    retry_policy: RetryPolicy = Field(default_factory=RetryPolicy)
+    current_retry: int = Field(default=0, description="Current retry attempt counter")
+    timeout_seconds: int = Field(default=0, description="Task timeout in seconds (0 = no timeout)")
+    depends_on: list[str] = Field(default_factory=list, description="UUIDs of tasks that must complete before this one runs")
+    webhook: Optional[WebhookConfig] = Field(default=None, description="Webhook notification config")
+    execution_history: list[ExecutionRecord] = Field(default_factory=list, description="Last N execution records")
+    max_history: int = Field(default=20, description="Max execution history records to keep")
+    tags: list[str] = Field(default_factory=list, description="User-defined tags for grouping/filtering")
+    priority: int = Field(default=0, description="Task priority (higher = runs first)")
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -147,6 +189,12 @@ class BaseTask(BaseModel):
                last_run: datetime | None = None,
                last_result: str | None = None,
                context_id: str | None = None,
+               retry_policy: RetryPolicy | None = None,
+               timeout_seconds: int | None = None,
+               depends_on: list[str] | None = None,
+               webhook: WebhookConfig | None = None,
+               tags: list[str] | None = None,
+               priority: int | None = None,
                **kwargs):
         with self._lock:
             if name is not None:
@@ -173,10 +221,63 @@ class BaseTask(BaseModel):
             if context_id is not None:
                 self.context_id = context_id
                 self.updated_at = datetime.now(timezone.utc)
+            if retry_policy is not None:
+                self.retry_policy = retry_policy
+                self.updated_at = datetime.now(timezone.utc)
+            if timeout_seconds is not None:
+                self.timeout_seconds = timeout_seconds
+                self.updated_at = datetime.now(timezone.utc)
+            if depends_on is not None:
+                self.depends_on = depends_on
+                self.updated_at = datetime.now(timezone.utc)
+            if webhook is not None:
+                self.webhook = webhook
+                self.updated_at = datetime.now(timezone.utc)
+            if tags is not None:
+                self.tags = tags
+                self.updated_at = datetime.now(timezone.utc)
+            if priority is not None:
+                self.priority = priority
+                self.updated_at = datetime.now(timezone.utc)
             for key, value in kwargs.items():
                 if value is not None:
                     setattr(self, key, value)
                     self.updated_at = datetime.now(timezone.utc)
+
+    def add_execution_record(self, record: ExecutionRecord) -> None:
+        """Add an execution record to history, trimming to max_history."""
+        with self._lock:
+            self.execution_history.append(record)
+            if len(self.execution_history) > self.max_history:
+                self.execution_history = self.execution_history[-self.max_history:]
+
+    def should_retry(self) -> bool:
+        """Check if task should be retried based on retry policy."""
+        with self._lock:
+            if not self.retry_policy.retry_on_error:
+                return False
+            return self.current_retry < self.retry_policy.max_retries
+
+    def get_retry_delay(self) -> float:
+        """Calculate the delay before next retry using exponential backoff."""
+        with self._lock:
+            delay = self.retry_policy.backoff_base * (2 ** self.current_retry)
+            return min(delay, self.retry_policy.backoff_max)
+
+    def check_dependencies_met(self, all_tasks: list) -> bool:
+        """Check if all dependency tasks have completed successfully."""
+        if not self.depends_on:
+            return True
+        for dep_uuid in self.depends_on:
+            dep_task = next((t for t in all_tasks if t.uuid == dep_uuid), None)
+            if dep_task is None:
+                # Dependency task doesn't exist — skip it
+                continue
+            if dep_task.state == TaskState.RUNNING:
+                return False  # Dependency still running
+            if dep_task.state == TaskState.ERROR:
+                return False  # Dependency failed
+        return True
 
     def check_schedule(self, frequency_seconds: float = 60.0) -> bool:
         return False
@@ -621,6 +722,9 @@ class TaskScheduler:
     _instance = None
     _running_deferred_tasks: Dict[str, DeferredTask]
     _running_tasks_lock: threading.RLock
+    # Elite-level: concurrency limiting
+    _max_concurrent_tasks: int
+    _shutting_down: bool
 
     @classmethod
     def get(cls) -> "TaskScheduler":
@@ -635,7 +739,41 @@ class TaskScheduler:
             self._printer = PrintStyle(italic=True, font_color="green", padding=False)
             self._running_deferred_tasks = {}
             self._running_tasks_lock = threading.RLock()
+            self._max_concurrent_tasks = 5  # Default concurrency limit
+            self._shutting_down = False
             self._initialized = True
+
+    @property
+    def max_concurrent_tasks(self) -> int:
+        return self._max_concurrent_tasks
+
+    @max_concurrent_tasks.setter
+    def max_concurrent_tasks(self, value: int) -> None:
+        self._max_concurrent_tasks = max(1, value)
+
+    @property
+    def running_count(self) -> int:
+        with self._running_tasks_lock:
+            return len(self._running_deferred_tasks)
+
+    def graceful_shutdown(self, timeout: float = 30.0) -> None:
+        """Gracefully stop all running tasks and prevent new ones from starting."""
+        self._shutting_down = True
+        PrintStyle.warning("Scheduler: graceful shutdown initiated")
+        with self._running_tasks_lock:
+            task_uuids = list(self._running_deferred_tasks.keys())
+        for task_uuid in task_uuids:
+            self.cancel_running_task(task_uuid)
+        # Wait for tasks to finish
+        deadline = time.time() + timeout
+        while self.running_count > 0 and time.time() < deadline:
+            time.sleep(0.5)
+        remaining = self.running_count
+        if remaining > 0:
+            PrintStyle.error(f"Scheduler: {remaining} task(s) still running after shutdown timeout")
+        else:
+            PrintStyle.standard("Scheduler: all tasks stopped cleanly")
+        self._shutting_down = False
 
     def _register_running_task(self, task_uuid: str, deferred_task: DeferredTask) -> None:
         with self._running_tasks_lock:
@@ -703,7 +841,31 @@ class TaskScheduler:
         return self._tasks.find_task_by_name(name)
 
     async def tick(self):
-        for task in await self._tasks.get_due_tasks():
+        if self._shutting_down:
+            return
+
+        due_tasks = await self._tasks.get_due_tasks()
+
+        # Sort by priority (higher first)
+        due_tasks.sort(key=lambda t: t.priority, reverse=True)
+
+        for task in due_tasks:
+            # Concurrency limit check
+            if self.running_count >= self._max_concurrent_tasks:
+                PrintStyle.warning(
+                    f"Scheduler: concurrency limit ({self._max_concurrent_tasks}) reached, "
+                    f"deferring task '{task.name}'"
+                )
+                break
+
+            # Dependency check
+            all_tasks = self._tasks.get_tasks()
+            if not task.check_dependencies_met(all_tasks):
+                PrintStyle.hint(
+                    f"Scheduler: task '{task.name}' waiting on dependencies"
+                )
+                continue
+
             await self._run_task(task)
 
     async def run_task_by_uuid(self, task_uuid: str, task_context: str | None = None):
@@ -808,6 +970,38 @@ class TaskScheduler:
             raise ValueError(f"Context ID mismatch for task {task.name}: context {context.id} != task {task.context_id}")
         save_tmp_chat(context)
 
+    async def _fire_webhook(self, task: Union[ScheduledTask, AdHocTask, PlannedTask], event: str, payload: Dict[str, Any]) -> None:
+        """Fire webhook notification for a task event (best-effort, non-blocking)."""
+        if not task.webhook or not task.webhook.url:
+            return
+        if event not in task.webhook.events:
+            return
+
+        import json as _json
+        try:
+            import urllib.request
+
+            data = _json.dumps({
+                "event": event,
+                "task_uuid": task.uuid,
+                "task_name": task.name,
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+                **payload,
+            }).encode("utf-8")
+
+            headers = {"Content-Type": "application/json", **task.webhook.headers}
+            req = urllib.request.Request(
+                task.webhook.url, data=data, headers=headers, method="POST",
+            )
+            loop = asyncio.get_event_loop()
+            await loop.run_in_executor(
+                None,
+                lambda: urllib.request.urlopen(req, timeout=task.webhook.timeout),
+            )
+            PrintStyle.standard(f"Webhook fired: {event} for task '{task.name}'")
+        except Exception as e:
+            PrintStyle.warning(f"Webhook failed for task '{task.name}' ({event}): {e}")
+
     async def _run_task(self, task: Union[ScheduledTask, AdHocTask, PlannedTask], task_context: str | None = None):
 
         async def _run_task_wrapper(task_uuid: str, task_context: str | None = None):
@@ -837,11 +1031,21 @@ class TaskScheduler:
 
             await current_task.on_run()
 
+            # Fire on_start webhook
+            await self._fire_webhook(current_task, "on_start", {"state": "running"})
+
+            # Track execution timing
+            exec_start = time.time()
+
             # the agent instance - init in try block
             agent = None
 
             try:
-                PrintStyle.info(f"Scheduler Task '{current_task.name}' started")
+                attempt = current_task.current_retry + 1
+                PrintStyle.info(
+                    f"Scheduler Task '{current_task.name}' started"
+                    + (f" (attempt {attempt}/{current_task.retry_policy.max_retries + 1})" if current_task.retry_policy.max_retries > 0 else "")
+                )
 
                 context = await self._get_chat_context(current_task)
                 AgentContext.use(context.id)
@@ -900,12 +1104,38 @@ class TaskScheduler:
                 # This ensures the task context is saved and can be found by polling
                 await self._persist_chat(current_task, context)
 
-                result = await agent.monologue()
+                # Execute with optional timeout enforcement
+                if current_task.timeout_seconds > 0:
+                    try:
+                        result = await asyncio.wait_for(
+                            agent.monologue(),
+                            timeout=current_task.timeout_seconds,
+                        )
+                    except asyncio.TimeoutError:
+                        raise TimeoutError(f"Task timed out after {current_task.timeout_seconds}s")
+                else:
+                    result = await agent.monologue()
 
                 # Success
-                PrintStyle.success(f"Scheduler Task '{current_task.name}' completed: {result}")
+                duration = time.time() - exec_start
+                PrintStyle.success(f"Scheduler Task '{current_task.name}' completed in {duration:.1f}s: {result}")
                 await self._persist_chat(current_task, context)
+
+                # Record success in execution history
+                current_task.add_execution_record(ExecutionRecord(
+                    duration_seconds=duration,
+                    status="success",
+                    result=str(result)[:2000],
+                    attempt=current_task.current_retry + 1,
+                ))
+                current_task.current_retry = 0  # Reset retry counter on success
+
                 await current_task.on_success(result)
+
+                # Fire success webhook
+                await self._fire_webhook(current_task, "on_success", {
+                    "result": str(result)[:2000], "duration_seconds": duration,
+                })
 
                 # Explicitly verify task was updated in storage after success
                 await self._tasks.reload()
@@ -915,32 +1145,81 @@ class TaskScheduler:
                     await self.update_task(task_uuid, state=TaskState.IDLE)
 
             except asyncio.CancelledError:
+                duration = time.time() - exec_start
                 PrintStyle.warning(f"Scheduler Task '{current_task.name}' cancelled by user")
+                current_task.add_execution_record(ExecutionRecord(
+                    duration_seconds=duration,
+                    status="cancelled",
+                    attempt=current_task.current_retry + 1,
+                ))
                 try:
                     await asyncio.shield(self.update_task(task_uuid, state=TaskState.IDLE))
                 except Exception:
                     pass
                 raise
             except Exception as e:
-                # Error
-                PrintStyle.error(f"Scheduler Task '{current_task.name}' failed: {e}")
-                await current_task.on_error(str(e))
+                duration = time.time() - exec_start
+                error_str = str(e)
+                PrintStyle.error(f"Scheduler Task '{current_task.name}' failed: {error_str}")
 
-                # Explicitly verify task was updated in storage after error
-                await self._tasks.reload()
-                updated_task = self.get_task_by_uuid(task_uuid)
-                if updated_task and updated_task.state != TaskState.ERROR:
-                    PrintStyle.warning(f"Fixing task state consistency: '{current_task.name}' state is not ERROR after failure")
-                    await self.update_task(task_uuid, state=TaskState.ERROR)
+                # Record error in execution history
+                current_task.add_execution_record(ExecutionRecord(
+                    duration_seconds=duration,
+                    status="timeout" if isinstance(e, TimeoutError) else "error",
+                    error=error_str[:2000],
+                    attempt=current_task.current_retry + 1,
+                ))
 
-                if agent:
-                    agent.handle_critical_exception(e)
+                # Fire error/timeout webhook
+                wh_event = "on_timeout" if isinstance(e, TimeoutError) else "on_error"
+                await self._fire_webhook(current_task, wh_event, {
+                    "error": error_str[:2000], "duration_seconds": duration,
+                })
+
+                # --- Retry logic ---
+                if current_task.should_retry():
+                    current_task.current_retry += 1
+                    retry_delay = current_task.get_retry_delay()
+                    PrintStyle.warning(
+                        f"Scheduler: retrying task '{current_task.name}' "
+                        f"(attempt {current_task.current_retry + 1}/{current_task.retry_policy.max_retries + 1}) "
+                        f"in {retry_delay:.1f}s"
+                    )
+                    await self.update_task(
+                        task_uuid,
+                        state=TaskState.RETRYING,
+                        current_retry=current_task.current_retry,
+                    )
+                    await asyncio.sleep(retry_delay)
+                    # Re-queue for execution by resetting to IDLE
+                    await self.update_task(task_uuid, state=TaskState.IDLE)
+                else:
+                    await current_task.on_error(error_str)
+
+                    # Explicitly verify task was updated in storage after error
+                    await self._tasks.reload()
+                    updated_task = self.get_task_by_uuid(task_uuid)
+                    if updated_task and updated_task.state not in (TaskState.ERROR, TaskState.RETRYING):
+                        PrintStyle.warning(f"Fixing task state consistency: '{current_task.name}' state is not ERROR after failure")
+                        await self.update_task(task_uuid, state=TaskState.ERROR)
+
+                    if agent:
+                        agent.handle_critical_exception(e)
             finally:
                 # Call on_finish for task-specific cleanup
                 try:
                     await asyncio.shield(current_task.on_finish())
                 except asyncio.CancelledError:
                     pass
+                except Exception:
+                    pass
+
+                # Persist execution history
+                try:
+                    await self.update_task(
+                        task_uuid,
+                        execution_history=current_task.execution_history,
+                    )
                 except Exception:
                     pass
 
@@ -1139,6 +1418,16 @@ def serialize_task(task: Union[ScheduledTask, AdHocTask, PlannedTask]) -> Dict[s
             "name": task.project_name,
             "color": task.project_color,
         },
+        # Elite-level fields
+        "retry_policy": task.retry_policy.model_dump() if task.retry_policy else None,
+        "current_retry": task.current_retry,
+        "timeout_seconds": task.timeout_seconds,
+        "depends_on": task.depends_on,
+        "webhook": task.webhook.model_dump() if task.webhook else None,
+        "execution_history": [r.model_dump() for r in task.execution_history[-5:]],  # Last 5 for API
+        "execution_history_count": len(task.execution_history),
+        "tags": task.tags,
+        "priority": task.priority,
     }
 
     # Add type-specific fields
@@ -1191,10 +1480,15 @@ def deserialize_task(task_data: Dict[str, Any], task_class: Optional[Type[T]] = 
         if determined_class == AdHocTask and not task_data.get('token'):  # type: ignore
             task_data['token'] = str(random.randint(1000000000000000000, 9999999999999999999))
 
+    # Handle RETRYING state from older versions or after restart — treat as IDLE
+    raw_state = task_data.get("state", TaskState.IDLE)
+    if raw_state == "retrying":
+        raw_state = TaskState.IDLE
+
     common_args = {
         "uuid": task_data.get("uuid"),
         "name": task_data.get("name"),
-        "state": TaskState(task_data.get("state", TaskState.IDLE)),
+        "state": TaskState(raw_state),
         "system_prompt": task_data.get("system_prompt", ""),
         "prompt": task_data.get("prompt", ""),
         "attachments": task_data.get("attachments", []),
@@ -1205,7 +1499,35 @@ def deserialize_task(task_data: Dict[str, Any], task_class: Optional[Type[T]] = 
         "last_run": parse_datetime(task_data.get("last_run")),
         "last_result": task_data.get("last_result"),
         "context_id": task_data.get("context_id"),
+        # Elite-level fields (backward-compatible defaults)
+        "timeout_seconds": task_data.get("timeout_seconds", 0),
+        "depends_on": task_data.get("depends_on", []),
+        "tags": task_data.get("tags", []),
+        "priority": task_data.get("priority", 0),
+        "current_retry": task_data.get("current_retry", 0),
     }
+
+    # Parse retry policy if present
+    retry_data = task_data.get("retry_policy")
+    if retry_data and isinstance(retry_data, dict):
+        common_args["retry_policy"] = RetryPolicy(**retry_data)
+
+    # Parse webhook if present
+    webhook_data = task_data.get("webhook")
+    if webhook_data and isinstance(webhook_data, dict) and webhook_data.get("url"):
+        common_args["webhook"] = WebhookConfig(**webhook_data)
+
+    # Parse execution history if present
+    history_data = task_data.get("execution_history", [])
+    if history_data and isinstance(history_data, list):
+        records = []
+        for rec in history_data:
+            if isinstance(rec, dict):
+                try:
+                    records.append(ExecutionRecord(**rec))
+                except Exception:
+                    pass
+        common_args["execution_history"] = records
 
     # Add type-specific fields
     if determined_class == ScheduledTask:  # type: ignore

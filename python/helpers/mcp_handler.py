@@ -1,5 +1,6 @@
 from abc import ABC, abstractmethod
 import re
+import time
 from typing import (
     List,
     Dict,
@@ -19,13 +20,154 @@ import threading
 import asyncio
 from contextlib import AsyncExitStack
 from shutil import which
-from datetime import timedelta
+from datetime import timedelta, datetime, timezone
 import json
 from python.helpers import errors
 from python.helpers import settings
 from python.helpers.log import LogItem
 
 import httpx
+
+
+# ---------------------------------------------------------------------------
+# Health Metrics & Circuit Breaker
+# ---------------------------------------------------------------------------
+class ServerHealthMetrics:
+    """Track health metrics for an MCP server."""
+
+    def __init__(self):
+        self.total_calls: int = 0
+        self.successful_calls: int = 0
+        self.failed_calls: int = 0
+        self.total_latency_ms: float = 0.0
+        self.last_success: Optional[float] = None
+        self.last_failure: Optional[float] = None
+        self.last_error: str = ""
+        self._lock = threading.Lock()
+
+    def record_success(self, latency_ms: float) -> None:
+        with self._lock:
+            self.total_calls += 1
+            self.successful_calls += 1
+            self.total_latency_ms += latency_ms
+            self.last_success = time.time()
+
+    def record_failure(self, error: str, latency_ms: float = 0.0) -> None:
+        with self._lock:
+            self.total_calls += 1
+            self.failed_calls += 1
+            self.total_latency_ms += latency_ms
+            self.last_failure = time.time()
+            self.last_error = error
+
+    @property
+    def avg_latency_ms(self) -> float:
+        with self._lock:
+            if self.total_calls == 0:
+                return 0.0
+            return self.total_latency_ms / self.total_calls
+
+    @property
+    def error_rate(self) -> float:
+        with self._lock:
+            if self.total_calls == 0:
+                return 0.0
+            return self.failed_calls / self.total_calls
+
+    @property
+    def success_rate(self) -> float:
+        with self._lock:
+            if self.total_calls == 0:
+                return 1.0
+            return self.successful_calls / self.total_calls
+
+    def to_dict(self) -> Dict[str, Any]:
+        with self._lock:
+            return {
+                "total_calls": self.total_calls,
+                "successful_calls": self.successful_calls,
+                "failed_calls": self.failed_calls,
+                "avg_latency_ms": round(self.avg_latency_ms, 2),
+                "error_rate": round(self.error_rate, 4),
+                "last_success": self.last_success,
+                "last_failure": self.last_failure,
+                "last_error": self.last_error,
+            }
+
+
+class CircuitBreaker:
+    """
+    Circuit breaker pattern for MCP servers.
+
+    States:
+        CLOSED  – normal operation, calls pass through
+        OPEN    – too many failures, calls are blocked
+        HALF_OPEN – after cooldown, allow one test call
+    """
+
+    CLOSED = "closed"
+    OPEN = "open"
+    HALF_OPEN = "half_open"
+
+    def __init__(
+        self,
+        failure_threshold: int = 5,
+        recovery_timeout: float = 60.0,
+        half_open_max_calls: int = 1,
+    ):
+        self.failure_threshold = failure_threshold
+        self.recovery_timeout = recovery_timeout
+        self.half_open_max_calls = half_open_max_calls
+        self._state = self.CLOSED
+        self._failure_count = 0
+        self._last_failure_time: float = 0.0
+        self._half_open_calls = 0
+        self._lock = threading.Lock()
+
+    @property
+    def state(self) -> str:
+        with self._lock:
+            if self._state == self.OPEN:
+                # Check if recovery timeout has elapsed
+                if time.time() - self._last_failure_time >= self.recovery_timeout:
+                    self._state = self.HALF_OPEN
+                    self._half_open_calls = 0
+            return self._state
+
+    def allow_request(self) -> bool:
+        state = self.state
+        if state == self.CLOSED:
+            return True
+        if state == self.HALF_OPEN:
+            with self._lock:
+                if self._half_open_calls < self.half_open_max_calls:
+                    self._half_open_calls += 1
+                    return True
+            return False
+        return False  # OPEN
+
+    def record_success(self) -> None:
+        with self._lock:
+            self._failure_count = 0
+            self._state = self.CLOSED
+            self._half_open_calls = 0
+
+    def record_failure(self) -> None:
+        with self._lock:
+            self._failure_count += 1
+            self._last_failure_time = time.time()
+            if self._failure_count >= self.failure_threshold:
+                self._state = self.OPEN
+                from python.helpers.print_style import PrintStyle
+                PrintStyle.warning(
+                    f"Circuit breaker OPENED after {self._failure_count} consecutive failures"
+                )
+
+    def reset(self) -> None:
+        with self._lock:
+            self._failure_count = 0
+            self._state = self.CLOSED
+            self._half_open_calls = 0
 
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
@@ -113,7 +255,7 @@ class MCPTool(Tool):
         error = ""
         try:
             response: CallToolResult = await MCPConfig.get_instance().call_tool(
-                self.name, kwargs
+                self.name, kwargs, max_retries=2,
             )
             message = "\n\n".join(
                 [item.text for item in response.content if item.type == "text"]
@@ -231,10 +373,14 @@ class MCPServerRemote(BaseModel):
 
     __lock: ClassVar[threading.Lock] = PrivateAttr(default=threading.Lock())
     __client: Optional["MCPClientRemote"] = PrivateAttr(default=None)
+    __health: ClassVar[ServerHealthMetrics] = PrivateAttr(default_factory=ServerHealthMetrics)
+    __circuit_breaker: ClassVar[CircuitBreaker] = PrivateAttr(default_factory=CircuitBreaker)
 
     def __init__(self, config: dict[str, Any]):
         super().__init__()
         self.__client = MCPClientRemote(self)
+        self.__health = ServerHealthMetrics()
+        self.__circuit_breaker = CircuitBreaker()
         self.update(config)
 
     def get_error(self) -> str:
@@ -255,13 +401,37 @@ class MCPServerRemote(BaseModel):
         with self.__lock:
             return self.__client.has_tool(tool_name)  # type: ignore
 
+    def get_health(self) -> Dict[str, Any]:
+        """Get health metrics for this server."""
+        return self.__health.to_dict()
+
+    def get_circuit_state(self) -> str:
+        """Get circuit breaker state."""
+        return self.__circuit_breaker.state
+
     async def call_tool(
         self, tool_name: str, input_data: Dict[str, Any]
     ) -> CallToolResult:
-        """Call a tool with the given input data"""
-        with self.__lock:
-            # We already run in an event loop, dont believe Pylance
-            return await self.__client.call_tool(tool_name, input_data)  # type: ignore
+        """Call a tool with the given input data, with health tracking and circuit breaker."""
+        if not self.__circuit_breaker.allow_request():
+            raise ConnectionError(
+                f"Circuit breaker OPEN for server '{self.name}'. "
+                f"Too many failures — will retry after cooldown."
+            )
+
+        start = time.time()
+        try:
+            with self.__lock:
+                result = await self.__client.call_tool(tool_name, input_data)  # type: ignore
+            latency = (time.time() - start) * 1000
+            self.__health.record_success(latency)
+            self.__circuit_breaker.record_success()
+            return result
+        except Exception as e:
+            latency = (time.time() - start) * 1000
+            self.__health.record_failure(str(e), latency)
+            self.__circuit_breaker.record_failure()
+            raise
 
     def update(self, config: dict[str, Any]) -> "MCPServerRemote":
         with self.__lock:
@@ -309,10 +479,14 @@ class MCPServerLocal(BaseModel):
 
     __lock: ClassVar[threading.Lock] = PrivateAttr(default=threading.Lock())
     __client: Optional["MCPClientLocal"] = PrivateAttr(default=None)
+    __health: ClassVar[ServerHealthMetrics] = PrivateAttr(default_factory=ServerHealthMetrics)
+    __circuit_breaker: ClassVar[CircuitBreaker] = PrivateAttr(default_factory=CircuitBreaker)
 
     def __init__(self, config: dict[str, Any]):
         super().__init__()
         self.__client = MCPClientLocal(self)
+        self.__health = ServerHealthMetrics()
+        self.__circuit_breaker = CircuitBreaker()
         self.update(config)
 
     def get_error(self) -> str:
@@ -333,13 +507,37 @@ class MCPServerLocal(BaseModel):
         with self.__lock:
             return self.__client.has_tool(tool_name)  # type: ignore
 
+    def get_health(self) -> Dict[str, Any]:
+        """Get health metrics for this server."""
+        return self.__health.to_dict()
+
+    def get_circuit_state(self) -> str:
+        """Get circuit breaker state."""
+        return self.__circuit_breaker.state
+
     async def call_tool(
         self, tool_name: str, input_data: Dict[str, Any]
     ) -> CallToolResult:
-        """Call a tool with the given input data"""
-        with self.__lock:
-            # We already run in an event loop, dont believe Pylance
-            return await self.__client.call_tool(tool_name, input_data)  # type: ignore
+        """Call a tool with the given input data, with health tracking and circuit breaker."""
+        if not self.__circuit_breaker.allow_request():
+            raise ConnectionError(
+                f"Circuit breaker OPEN for server '{self.name}'. "
+                f"Too many failures — will retry after cooldown."
+            )
+
+        start = time.time()
+        try:
+            with self.__lock:
+                result = await self.__client.call_tool(tool_name, input_data)  # type: ignore
+            latency = (time.time() - start) * 1000
+            self.__health.record_success(latency)
+            self.__circuit_breaker.record_success()
+            return result
+        except Exception as e:
+            latency = (time.time() - start) * 1000
+            self.__health.record_failure(str(e), latency)
+            self.__circuit_breaker.record_failure()
+            raise
 
     def update(self, config: dict[str, Any]) -> "MCPServerLocal":
         with self.__lock:
@@ -647,7 +845,7 @@ class MCPConfig(BaseModel):
             return ""
 
     def get_servers_status(self) -> list[dict[str, Any]]:
-        """Get status of all servers"""
+        """Get status of all servers including health metrics."""
         result = []
         with self.__lock:
             # add connected/working servers
@@ -662,6 +860,9 @@ class MCPConfig(BaseModel):
                 error = server.get_error()
                 # get log bool
                 has_log = server.get_log() != ""
+                # health metrics
+                health = server.get_health() if hasattr(server, 'get_health') else {}
+                circuit_state = server.get_circuit_state() if hasattr(server, 'get_circuit_state') else "unknown"
 
                 # add server status to result
                 result.append(
@@ -671,6 +872,8 @@ class MCPConfig(BaseModel):
                         "error": error,
                         "tool_count": tool_count,
                         "has_log": has_log,
+                        "health": health,
+                        "circuit_state": circuit_state,
                     }
                 )
 
@@ -683,6 +886,8 @@ class MCPConfig(BaseModel):
                         "error": disconnected["error"],
                         "tool_count": 0,
                         "has_log": False,
+                        "health": {},
+                        "circuit_state": "open",
                     }
                 )
 
@@ -696,10 +901,14 @@ class MCPConfig(BaseModel):
                         tools = server.get_tools()
                     except Exception:
                         tools = []
+                    health = server.get_health() if hasattr(server, 'get_health') else {}
+                    circuit = server.get_circuit_state() if hasattr(server, 'get_circuit_state') else "unknown"
                     return {
                         "name": server.name,
                         "description": server.description,
                         "tools": tools,
+                        "health": health,
+                        "circuit_state": circuit,
                     }
             return {}
 
@@ -790,17 +999,131 @@ class MCPConfig(BaseModel):
         return MCPTool(agent=agent, name=tool_name, method=None, args={}, message="", loop_data=None)
 
     async def call_tool(
-        self, tool_name: str, input_data: Dict[str, Any]
+        self, tool_name: str, input_data: Dict[str, Any],
+        max_retries: int = 2,
     ) -> CallToolResult:
-        """Call a tool with the given input data"""
+        """Call a tool with automatic retry on transient failures."""
         if "." not in tool_name:
             raise ValueError(f"Tool {tool_name} not found")
         server_name_part, tool_name_part = tool_name.split(".")
+
+        target_server = None
         with self.__lock:
             for server in self.servers:
                 if server.name == server_name_part and server.has_tool(tool_name_part):
-                    return await server.call_tool(tool_name_part, input_data)
+                    target_server = server
+                    break
+
+        if target_server is None:
             raise ValueError(f"Tool {tool_name} not found")
+
+        last_exc: Optional[Exception] = None
+        for attempt in range(max_retries + 1):
+            try:
+                return await target_server.call_tool(tool_name_part, input_data)
+            except ConnectionError as e:
+                last_exc = e
+                if attempt < max_retries:
+                    delay = min(2.0 * (2 ** attempt), 30.0)
+                    PrintStyle.warning(
+                        f"MCP call_tool retry {attempt + 1}/{max_retries} "
+                        f"for {tool_name} after {delay:.1f}s — {e}"
+                    )
+                    await asyncio.sleep(delay)
+                else:
+                    raise
+            except Exception:
+                raise
+        raise last_exc  # type: ignore[misc]
+
+    async def refresh_tools(self, server_name: str = "") -> None:
+        """
+        Refresh tool cache for one or all connected servers.
+
+        Args:
+            server_name: Specific server to refresh, or empty string for all.
+        """
+        with self.__lock:
+            targets = [
+                s for s in self.servers
+                if not server_name or s.name == server_name
+            ]
+
+        if not targets:
+            PrintStyle.warning(f"No server found for refresh: {server_name}")
+            return
+
+        async def _refresh(server):
+            try:
+                await server.initialize()
+                PrintStyle.standard(f"MCP tools refreshed for server '{server.name}'")
+            except Exception as e:
+                PrintStyle.error(f"Failed to refresh tools for '{server.name}': {e}")
+
+        await asyncio.gather(*[_refresh(s) for s in targets])
+
+    async def reconnect_server(self, server_name: str) -> bool:
+        """
+        Attempt to reconnect a disconnected server.
+
+        Returns True if reconnection succeeded.
+        """
+        # Check if it's in the disconnected list
+        target_config = None
+        with self.__lock:
+            for i, disc in enumerate(self.disconnected_servers):
+                if disc.get("name") == server_name:
+                    target_config = disc.get("config", {})
+                    self.disconnected_servers.pop(i)
+                    break
+
+        if target_config is None:
+            PrintStyle.warning(f"Server '{server_name}' not found in disconnected list")
+            return False
+
+        try:
+            if target_config.get("url") or target_config.get("serverUrl"):
+                new_server = MCPServerRemote(target_config)
+            else:
+                new_server = MCPServerLocal(target_config)
+
+            await new_server.initialize()
+
+            with self.__lock:
+                self.servers.append(new_server)
+
+            PrintStyle.standard(f"Successfully reconnected server '{server_name}'")
+            return True
+        except Exception as e:
+            PrintStyle.error(f"Reconnection failed for '{server_name}': {e}")
+            with self.__lock:
+                self.disconnected_servers.append({
+                    "config": target_config,
+                    "error": str(e),
+                    "name": server_name,
+                })
+            return False
+
+    def get_health_summary(self) -> Dict[str, Any]:
+        """Get aggregated health summary across all servers."""
+        total_calls = 0
+        total_errors = 0
+        server_metrics = {}
+        with self.__lock:
+            for server in self.servers:
+                if hasattr(server, 'get_health'):
+                    health = server.get_health()
+                    server_metrics[server.name] = health
+                    total_calls += health.get("total_calls", 0)
+                    total_errors += health.get("failed_calls", 0)
+        return {
+            "total_servers": len(self.servers),
+            "disconnected_servers": len(self.disconnected_servers),
+            "total_calls": total_calls,
+            "total_errors": total_errors,
+            "overall_error_rate": round(total_errors / total_calls, 4) if total_calls > 0 else 0.0,
+            "per_server": server_metrics,
+        }
 
 
 T = TypeVar("T")
